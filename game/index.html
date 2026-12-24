@@ -238,10 +238,11 @@ const S = {
   level: 1, xp: 0, kills: 0, discovered: new Set(['village']),
   toast: '', toastT: 0, dialog: null, dialogLine: 0, muted: false,
   cam: { x: PLACES.village.x, y: PLACES.village.y, zoom: 1 },
-  player: { x: PLACES.village.x, y: PLACES.village.y + 150, vx: 0, vy: 0, dir: -Math.PI / 2, hp: 5, maxHp: 5, stamina: 1, swing: 0, hurt: 0, walk: 0, vehicle: null },
+  player: { x: PLACES.village.x, y: PLACES.village.y + 150, vx: 0, vy: 0, dir: -Math.PI / 2, hp: 5, maxHp: 5, stamina: 1, swing: 0, hurt: 0, walk: 0, vehicle: null, dash: 0, dashCd: 0 },
   cart: { x: PLACES.village.x + 210, y: PLACES.village.y + 180, dir: 0.4 },
   boat: { x: PLACES.harbor.x + 40, y: PLACES.harbor.y + 190, dir: Math.PI / 2 },
-  sprites: [], particles: [], birds: [], rain: [],
+  sprites: [], particles: [], birds: [], rain: [], floaters: [], shake: 0,
+  guardian: null, guardianDown: false,
 };
 for (let i = 0; i < 14; i++) S.birds.push({ x: rng() * WORLD.w, y: rng() * WORLD.h, a: rng() * TAU, s: 26 + rng() * 30, ph: rng() * TAU });
 function toast(msg) { S.toast = msg; S.toastT = 4.2; statusEl.textContent = msg; }
@@ -261,7 +262,7 @@ function save() {
     localStorage.setItem('emberfall-isle', JSON.stringify({
       quest: S.quest, coins: S.coins, berries: S.berries, shells: S.shells, crystals: S.crystals,
       potions: S.potions, level: S.level, xp: S.xp, kills: S.kills, won: S.won,
-      x: S.player.x, y: S.player.y, lit: BRAZIERS.map(b => b.lit),
+      x: S.player.x, y: S.player.y, lit: BRAZIERS.map(b => b.lit), discovered: [...S.discovered], guardianDown: S.guardianDown,
       taken: pickups.map(p => p.taken ? 1 : 0).join(''),
     }));
   } catch (e) { /* private mode: play on without saving */ }
@@ -273,6 +274,8 @@ function load() {
     Object.assign(S, { quest: d.quest, coins: d.coins, berries: d.berries, shells: d.shells, crystals: d.crystals, potions: d.potions, level: d.level, xp: d.xp, kills: d.kills, won: d.won });
     S.player.x = d.x; S.player.y = d.y; S.player.maxHp = Math.min(9, 4 + S.level); S.player.hp = S.player.maxHp;
     BRAZIERS.forEach((b, i) => b.lit = !!d.lit[i]);
+    if (d.discovered) S.discovered = new Set(d.discovered);
+    S.guardianDown = !!d.guardianDown;
     pickups.forEach((p, i) => p.taken = d.taken[i] === '1');
   } catch (e) { /* fresh start */ }
 }
@@ -324,6 +327,7 @@ window.addEventListener('keydown', e => {
   if (k === 'b') buyPotion();
   if (k === 'q') drinkPotion();
   if (k === ' ') swing();
+  if (k === 'k' || k === 'control') dash();
   if (k === 'r' && S.over) respawn();
 });
 window.addEventListener('keyup', e => keys[e.key.toLowerCase()] = false);
@@ -332,9 +336,12 @@ cv.addEventListener('pointerdown', e => {
   mouse.down = true; mouse.x = e.clientX; mouse.y = e.clientY; audio();
   if (!S.started) { S.started = true; toast(QUESTS[S.quest].text); return; }
   if (S.dialog) { advanceDialog(); return; }
+  if (S.mapOpen) { mapClick(e.clientX, e.clientY); return; }
+  if (e.button === 2) { dash(); return; }
   swing();
 });
 window.addEventListener('pointerup', () => mouse.down = false);
+cv.addEventListener('contextmenu', e => e.preventDefault());
 cv.addEventListener('wheel', e => { S.cam.zoom = clamp(S.cam.zoom * (e.deltaY < 0 ? 1.1 : 0.9), 0.55, 1.7); }, { passive: true });
 const joy = { active: false, id: null, ox: 0, oy: 0, dx: 0, dy: 0 };
 cv.addEventListener('touchstart', e => {
@@ -365,6 +372,11 @@ function interact() {
     }
   }
   if (dist(p.x, p.y, PLACES.shrine.x, PLACES.shrine.y) < 150) {
+    if (S.quest === 5 && !S.guardianDown) {
+      if (!S.guardian) spawnGuardian();
+      toast('The Ashen Guardian bars the altar — banish it with your lantern-sword!');
+      return;
+    }
     if (S.quest === 5) {
       S.won = true; completeQuest();
       for (let i = 0; i < 6; i++) setTimeout(() => burst(PLACES.shrine.x + (Math.random() - 0.5) * 500, PLACES.shrine.y - 160 - Math.random() * 220, ['#ffd166', '#ef476f', '#06d6a0', '#4cc9f0'][i % 4], 42), i * 260);
@@ -408,15 +420,39 @@ function drinkPotion() {
   if (S.player.hp >= S.player.maxHp) { toast('Hearts already full.'); return; }
   S.potions--; S.player.hp = S.player.maxHp; burst(S.player.x, S.player.y - 30, '#06d6a0', 18); chime(740); save();
 }
+function floater(x, y, text, color) { S.floaters.push({ x, y, text, color: color || '#ffd166', life: 1.1 }); }
+function dash() {
+  const p = S.player;
+  if (!S.started || S.over || p.vehicle || p.dashCd > 0 || S.dialog) return;
+  p.dash = 0.22; p.dashCd = 1.1; p.hurt = Math.max(p.hurt, 0.28);
+  tone(520, 0.18, 'sine', 0.05, 980);
+  for (let i = 0; i < 12; i++) S.particles.push({ x: p.x, y: p.y - 16, vx: -Math.cos(p.dir) * (60 + Math.random() * 120), vy: -Math.sin(p.dir) * 60 + (Math.random() - 0.5) * 60, life: 0.45, color: '#a8dadc', r: 3 });
+}
+function spawnGuardian() {
+  S.guardian = { x: PLACES.shrine.x + 210, y: PLACES.shrine.y + 130, vx: 0, vy: 0, hp: 14, maxHp: 14, ph: 0, bite: 0, chargeT: 2.2, charging: 0 };
+  S.shake = 0.5; tone(98, 1.1, 'sawtooth', 0.09, 49);
+  burst(S.guardian.x, S.guardian.y, '#9d4edd', 44);
+}
 function swing() {
   const p = S.player;
   if (!S.started || S.over || p.vehicle || p.swing > 0) return;
   p.swing = 0.32;
   tone(900, 0.14, 'sawtooth', 0.025, 240);
+  const g = S.guardian;
+  if (g && dist(p.x, p.y, g.x, g.y) < 150) {
+    g.hp--; g.vx += Math.cos(p.dir) * 120; g.vy += Math.sin(p.dir) * 120;
+    burst(g.x, g.y - 30, '#e0aaff', 16); floater(g.x, g.y - 110, '-1', '#e0aaff'); S.shake = Math.max(S.shake, 0.18);
+    if (g.hp <= 0) {
+      S.guardian = null; S.guardianDown = true; S.kills++; S.coins += 60; gainXp(80);
+      burst(g.x, g.y - 30, '#ffd166', 70); S.shake = 0.6;
+      toast('Guardian banished +60 coins — the altar is open. Press E!');
+      fanfare(); save();
+    }
+  }
   for (const sp of S.sprites) {
     if (dist(p.x, p.y, sp.x, sp.y) < 105) {
       sp.hp--; sp.vx += Math.cos(p.dir) * 260; sp.vy += Math.sin(p.dir) * 260;
-      burst(sp.x, sp.y, '#c77dff', 10);
+      burst(sp.x, sp.y, '#c77dff', 10); floater(sp.x, sp.y - 56, '-1', '#e0aaff'); S.shake = Math.max(S.shake, 0.12);
       if (sp.hp <= 0 && !sp.dead) {
         sp.dead = true; S.kills++; S.coins += 3; gainXp(12);
         burst(sp.x, sp.y, '#ffd166', 24); toast('Sprite banished +3 coins'); chime(1175);
@@ -471,6 +507,7 @@ function update(dt) {
   if (sprint > 1 && il > 0.1) p.stamina = Math.max(0, p.stamina - dt * 0.32);
   else p.stamina = Math.min(1, p.stamina + dt * 0.22);
   let speed = 235 * sprint;
+  if (p.dash > 0) speed = 980;
   if (p.vehicle === 'cart') speed = roadDist(p.x, p.y) < 80 ? 520 : 360;
   if (p.vehicle === 'boat') speed = 430;
   if (!p.vehicle && isSand(p.x, p.y)) speed *= 0.82;
@@ -492,6 +529,9 @@ function update(dt) {
   if (p.vehicle === 'cart') { S.cart.x = p.x; S.cart.y = p.y; S.cart.dir = p.dir; }
   if (p.vehicle === 'boat') { S.boat.x = p.x; S.boat.y = p.y; S.boat.dir = p.dir; }
   if (p.swing > 0) p.swing -= dt;
+  if (p.dash > 0) { p.dash -= dt; S.particles.push({ x: p.x, y: p.y - 14, vx: 0, vy: 0, life: 0.3, color: 'rgba(168,218,220,0.8)', r: 9 }); }
+  if (p.dashCd > 0) p.dashCd -= dt;
+  if (S.shake > 0) S.shake -= dt;
   if (p.hurt > 0) p.hurt -= dt;
   /* camera follows with lookahead */
   S.cam.x = lerp(S.cam.x, p.x + p.vx * 0.35, 1 - Math.pow(0.001, dt));
@@ -499,7 +539,7 @@ function update(dt) {
   /* discovery */
   for (const k in PLACES) {
     if (!S.discovered.has(k) && dist(p.x, p.y, PLACES[k].x, PLACES[k].y) < 420) {
-      S.discovered.add(k); toast('Discovered: ' + PLACES[k].name); gainXp(15); chime(784);
+      S.discovered.add(k); S.coins += 10; toast('✦ Discovered: ' + PLACES[k].name + '  +10 coins  (' + S.discovered.size + '/8)'); gainXp(15); chime(784); burst(PLACES[k].x, PLACES[k].y - 60, '#ffd166', 30); save();
     }
   }
   /* pickups */
@@ -542,12 +582,36 @@ function update(dt) {
     sp.vx *= 0.92; sp.vy *= 0.92;
     if (d < 52 && sp.bite <= 0 && p.hurt <= 0 && !S.over) {
       sp.bite = 1.1; p.hurt = 0.9; p.hp--;
-      burst(p.x, p.y - 24, '#ef476f', 14); tone(196, 0.3, 'sawtooth', 0.07, 98);
+      burst(p.x, p.y - 24, '#ef476f', 14); floater(p.x, p.y - 70, '-1 ♥', '#ef476f'); S.shake = Math.max(S.shake, 0.3); tone(196, 0.3, 'sawtooth', 0.07, 98);
       if (p.hp <= 0) { S.over = true; toast('The sprites got you… press R to wake in the village'); }
       else toast('Ouch! ' + p.hp + ' hearts left — Q for a potion');
     }
   }
   S.sprites = S.sprites.filter(sp => !sp.dead);
+  /* ashen guardian */
+  if (S.quest === 5 && !S.guardianDown && !S.guardian && dist(p.x, p.y, PLACES.shrine.x, PLACES.shrine.y) < 560) spawnGuardian();
+  const gd = S.guardian;
+  if (gd) {
+    gd.ph += dt * 4; gd.bite -= dt; gd.chargeT -= dt;
+    const d = dist(gd.x, gd.y, p.x, p.y);
+    if (gd.charging > 0) { gd.charging -= dt; }
+    else if (gd.chargeT <= 0 && d < 520 && d > 130) {
+      gd.charging = 0.55; gd.chargeT = 2.6;
+      gd.vx = (p.x - gd.x) / d * 560; gd.vy = (p.y - gd.y) / d * 560;
+      tone(147, 0.5, 'sawtooth', 0.06, 73); toast('The Guardian charges — dash with K!');
+    } else if (d > 76) { gd.vx = lerp(gd.vx, (p.x - gd.x) / d * 132, dt * 1.6); gd.vy = lerp(gd.vy, (p.y - gd.y) / d * 132, dt * 1.6); }
+    gd.x += gd.vx * dt; gd.y += gd.vy * dt; gd.vx *= 0.94; gd.vy *= 0.94;
+    if (Math.random() < dt * 22) S.particles.push({ x: gd.x + (Math.random() - 0.5) * 70, y: gd.y - 20, vx: 0, vy: -46, life: 0.7, color: '#9d4edd', r: 3.4 });
+    if (d < 84 && gd.bite <= 0 && p.hurt <= 0 && !S.over) {
+      gd.bite = 1.2; p.hurt = 0.9; p.hp--;
+      burst(p.x, p.y - 24, '#ef476f', 18); floater(p.x, p.y - 70, '-1 ♥', '#ef476f'); S.shake = 0.45;
+      tone(130, 0.4, 'sawtooth', 0.08, 65);
+      if (p.hp <= 0) { S.over = true; toast('The Guardian got you… press R to wake in the village'); }
+      else toast('Guardian hit! ' + p.hp + ' hearts — Q potion, K dash');
+    }
+  }
+  for (const f of S.floaters) { f.y -= 44 * dt; f.life -= dt; }
+  S.floaters = S.floaters.filter(f => f.life > 0);
   updateAmbient(dt);
 }
 function updateAmbient(dt) {
@@ -839,7 +903,8 @@ function drawPickup(pk) {
 function drawWorld() {
   const zoom = S.cam.zoom * clamp(Math.min(VW, VH) / 760, 0.62, 1.15);
   ctx.save();
-  ctx.translate(VW / 2, VH / 2); ctx.scale(zoom, zoom); ctx.translate(-S.cam.x, -S.cam.y);
+  const shx = S.shake > 0 ? (Math.random() - 0.5) * 22 * S.shake : 0, shy = S.shake > 0 ? (Math.random() - 0.5) * 22 * S.shake : 0;
+  ctx.translate(VW / 2 + shx, VH / 2 + shy); ctx.scale(zoom, zoom); ctx.translate(-S.cam.x, -S.cam.y);
   drawTerrain(S.cam.x, S.cam.y, zoom);
   const viewR = Math.hypot(VW, VH) / 2 / zoom + 220;
   const near = (x, y) => dist(x, y, S.cam.x, S.cam.y) < viewR;
@@ -914,6 +979,33 @@ function drawWorld() {
   } });
   drawLandmarks();
   drawables.sort((a, b) => a.y - b.y).forEach(d => d.f());
+  /* ashen guardian */
+  if (S.guardian) {
+    const gd = S.guardian, bob = Math.sin(gd.ph) * 9;
+    shadow(gd.x, gd.y + 34, 52, 15);
+    const gg = ctx.createRadialGradient(gd.x, gd.y - 34 + bob, 8, gd.x, gd.y - 34 + bob, 86);
+    gg.addColorStop(0, '#e0aaff'); gg.addColorStop(0.55, '#7b2cbf'); gg.addColorStop(1, 'rgba(36,0,70,0.92)');
+    ctx.fillStyle = gg;
+    ctx.beginPath(); ctx.ellipse(gd.x, gd.y - 34 + bob, 56, 68, 0, 0, TAU); ctx.fill();
+    ctx.fillStyle = '#ffd166';
+    for (let i = -1; i <= 1; i++) { ctx.beginPath(); ctx.moveTo(gd.x + i * 30 - 10, gd.y - 96 + bob); ctx.lineTo(gd.x + i * 30, gd.y - 128 + bob); ctx.lineTo(gd.x + i * 30 + 10, gd.y - 96 + bob); ctx.closePath(); ctx.fill(); }
+    ctx.fillStyle = '#fff';
+    ctx.beginPath(); ctx.arc(gd.x - 19, gd.y - 48 + bob, 9, 0, TAU); ctx.fill();
+    ctx.beginPath(); ctx.arc(gd.x + 19, gd.y - 48 + bob, 9, 0, TAU); ctx.fill();
+    ctx.fillStyle = '#240046';
+    ctx.beginPath(); ctx.arc(gd.x - 19, gd.y - 46 + bob, 4.4, 0, TAU); ctx.fill();
+    ctx.beginPath(); ctx.arc(gd.x + 19, gd.y - 46 + bob, 4.4, 0, TAU); ctx.fill();
+    ctx.strokeStyle = '#240046'; ctx.lineWidth = 6; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(gd.x - 30, gd.y - 66 + bob); ctx.lineTo(gd.x - 8, gd.y - 56 + bob); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(gd.x + 30, gd.y - 66 + bob); ctx.lineTo(gd.x + 8, gd.y - 56 + bob); ctx.stroke();
+    ctx.fillStyle = '#240046';
+    ctx.beginPath(); ctx.ellipse(gd.x, gd.y - 8 + bob, 17, 12, 0, 0, TAU); ctx.fill();
+    ctx.fillStyle = '#fff';
+    for (let i = -1; i <= 1; i++) { ctx.beginPath(); ctx.moveTo(gd.x + i * 13 - 5, gd.y - 16 + bob); ctx.lineTo(gd.x + i * 13, gd.y - 4 + bob); ctx.lineTo(gd.x + i * 13 + 5, gd.y - 16 + bob); ctx.closePath(); ctx.fill(); }
+  }
+  ctx.font = 'bold 21px Georgia'; ctx.textAlign = 'center';
+  for (const f of S.floaters) { ctx.globalAlpha = clamp(f.life, 0, 1); ctx.fillStyle = f.color; ctx.fillText(f.text, f.x, f.y); }
+  ctx.globalAlpha = 1; ctx.textAlign = 'left';
   /* objective beacon */
   if (S.started && S.quest < QUESTS.length - 1) {
     const tg = QUESTS[S.quest].target();
@@ -1022,7 +1114,7 @@ function drawMinimap() {
 }
 function drawHUD() {
   const p = S.player;
-  panel(18, 18, 318, 104);
+  panel(18, 18, 374, 104);
   ctx.textAlign = 'left';
   for (let i = 0; i < p.maxHp; i++) {
     ctx.fillStyle = i < p.hp ? '#ef476f' : 'rgba(255,255,255,0.22)';
@@ -1033,7 +1125,7 @@ function drawHUD() {
   ctx.fillStyle = '#06d6a0'; rr(36, 64, 180 * p.stamina, 10, 5); ctx.fill();
   ctx.fillStyle = '#fff7e0'; ctx.font = '600 16px Georgia';
   ctx.fillText('Lv ' + S.level + '   ● ' + S.coins + ' coins   🧪 ' + S.potions, 36, 102);
-  ctx.fillText('🍒 ' + S.berries + '   🐚 ' + S.shells + '   ◆ ' + S.crystals, 196, 102);
+  ctx.fillText('🍒 ' + S.berries + '   🐚 ' + S.shells + '   ◆ ' + S.crystals + '   ✦ ' + S.discovered.size + '/8', 196, 102);
   const q = QUESTS[S.quest];
   const tg = q.target();
   const d = Math.round(dist(p.x, p.y, tg.x, tg.y) / 10);
@@ -1052,7 +1144,16 @@ function drawHUD() {
   ctx.fillStyle = '#fff7e0'; ctx.font = '600 16px Georgia'; ctx.textAlign = 'center';
   ctx.fillText((nightAmount() > 0.5 ? '☾ ' : '☀ ') + String(hour).padStart(2, '0') + ':' + String(mins).padStart(2, '0') + (S.weather === 'rain' ? '  🌧 rain' : '  clear'), VW - 107, VH - 35);
   ctx.textAlign = 'left'; ctx.fillStyle = 'rgba(255,247,224,0.85)'; ctx.font = '14px Georgia';
-  ctx.fillText('WASD move · Shift sprint · E talk · F ride/sail · Space sword · H help', 20, VH - 20);
+  ctx.fillText('WASD move · Shift sprint · K dash' + (p.dashCd > 0 ? ' (' + p.dashCd.toFixed(1) + ')' : ' ✓') + ' · E talk · F ride/sail · Space sword · H help', 20, VH - 20);
+  if (S.guardian) {
+    const bw = Math.min(560, VW - 120);
+    panel(VW / 2 - bw / 2, 84, bw, 52);
+    ctx.fillStyle = '#e0aaff'; ctx.font = 'bold 17px Georgia'; ctx.textAlign = 'center';
+    ctx.fillText('♆  THE ASHEN GUARDIAN  ♆', VW / 2, 108);
+    ctx.fillStyle = 'rgba(255,255,255,0.2)'; rr(VW / 2 - bw / 2 + 18, 118, bw - 36, 10, 5); ctx.fill();
+    ctx.fillStyle = '#c77dff'; rr(VW / 2 - bw / 2 + 18, 118, (bw - 36) * Math.max(0, S.guardian.hp) / S.guardian.maxHp, 10, 5); ctx.fill();
+    ctx.textAlign = 'left';
+  }
   /* context prompt */
   let prompt = '';
   const n = nearestNpc(120);
@@ -1109,12 +1210,31 @@ function wrapText(text, x, y, maxW, lh) {
   }
   ctx.fillText(line, x, yy);
 }
-function drawFullMap() {
-  ctx.fillStyle = 'rgba(7,14,28,0.88)'; ctx.fillRect(0, 0, VW, VH);
+function mapGeom() {
   const mw = Math.min(VW - 90, (VH - 150) * WORLD.w / WORLD.h);
   const mh = mw * WORLD.h / WORLD.w;
-  const ox = (VW - mw) / 2, oy = (VH - mh) / 2 + 18;
-  const sx = mw / WORLD.w, sy = mh / WORLD.h;
+  return { mw, mh, ox: (VW - mw) / 2, oy: (VH - mh) / 2 + 18, sx: mw / WORLD.w, sy: mh / WORLD.h };
+}
+function mapClick(mx, my) {
+  const { ox, oy, sx, sy } = mapGeom();
+  for (const k in PLACES) {
+    if (!S.discovered.has(k)) continue;
+    if (dist(mx, my, ox + PLACES[k].x * sx, oy + PLACES[k].y * sy) < 40) {
+      const p = S.player;
+      p.vehicle = null; p.x = PLACES[k].x; p.y = PLACES[k].y + 150;
+      if (isWater(p.x, p.y)) p.y = PLACES[k].y - 150;
+      S.cam.x = p.x; S.cam.y = p.y; S.mapOpen = false;
+      burst(p.x, p.y - 30, '#ffd166', 36); chime(880);
+      toast('✦ Fast travel — ' + PLACES[k].name);
+      save();
+      return;
+    }
+  }
+  toast('Click a discovered place (✦) to fast-travel there.');
+}
+function drawFullMap() {
+  ctx.fillStyle = 'rgba(7,14,28,0.88)'; ctx.fillRect(0, 0, VW, VH);
+const { mw, mh, ox, oy, sx, sy } = mapGeom();
   panel(ox - 18, oy - 58, mw + 36, mh + 92);
   ctx.fillStyle = '#ffd166'; ctx.font = 'bold 28px Georgia'; ctx.textAlign = 'center';
   ctx.fillText('Emberfall Isle', VW / 2, oy - 20);
@@ -1142,12 +1262,14 @@ function drawFullMap() {
     const mx = ox + PLACES[k].x * sx, my = oy + PLACES[k].y * sy;
     ctx.fillStyle = '#13233c'; ctx.beginPath(); ctx.arc(mx, my, 15, 0, TAU); ctx.fill();
     ctx.strokeStyle = '#ffd166'; ctx.lineWidth = 2; ctx.stroke();
-    ctx.fillStyle = '#fff7e0'; ctx.font = '15px Georgia'; ctx.fillText(PLACES[k].icon, mx, my + 5);
+    const found = S.discovered.has(k);
+    ctx.fillStyle = found ? '#fff7e0' : 'rgba(255,247,224,0.45)'; ctx.font = '15px Georgia'; ctx.fillText(found ? PLACES[k].icon : '?', mx, my + 5);
     ctx.font = '600 16px Georgia';
     ctx.fillStyle = 'rgba(10,20,38,0.75)';
-    const w = ctx.measureText(PLACES[k].name).width + 14;
+    const label2 = S.discovered.has(k) ? '✦ ' + PLACES[k].name : 'Undiscovered';
+    const w = ctx.measureText(label2).width + 14;
     rr(mx - w / 2, my + 18, w, 24, 8); ctx.fill();
-    ctx.fillStyle = '#fff7e0'; ctx.fillText(PLACES[k].name, mx, my + 35);
+    ctx.fillStyle = '#fff7e0'; ctx.fillText(label2, mx, my + 35);
   }
   ctx.fillStyle = '#ffd166';
   ctx.beginPath(); ctx.arc(ox + tg.x * sx, oy + tg.y * sy, 10 + Math.sin(S.t * 4) * 2.5, 0, TAU); ctx.fill();
@@ -1157,7 +1279,7 @@ function drawFullMap() {
   ctx.beginPath(); ctx.moveTo(15, 0); ctx.lineTo(-10, -10); ctx.lineTo(-6, 0); ctx.lineTo(-10, 10); ctx.closePath(); ctx.fill();
   ctx.restore();
   ctx.fillStyle = '#fff7e0'; ctx.font = '16px Georgia';
-  ctx.fillText('You are the white arrow · gold dashed line is your route · M to close', VW / 2, oy + mh + 32);
+  ctx.fillText('You are the white arrow · gold dashed line is your route · click ✦ place to fast-travel · M to close', VW / 2, oy + mh + 32);
   ctx.textAlign = 'left';
 }
 function drawTitle() {
@@ -1174,6 +1296,24 @@ function drawTitle() {
   ctx.fillText('EMBERFALL ISLE', VW / 2, VH * 0.24);
   ctx.fillStyle = '#fff7e0'; ctx.font = 'italic 25px Georgia';
   ctx.fillText('An open-world adventure — relight the shrine, cross the isle your way', VW / 2, VH * 0.24 + 48);
+  for (let i = 0; i < 70; i++) {
+    const ex = (i * 173.3 + Math.sin(S.t * 0.7 + i) * 26) % VW;
+    const ey = VH - ((i * 97.7 + S.t * (26 + (i % 5) * 9)) % (VH * 0.92));
+    ctx.globalAlpha = 0.25 + 0.65 * Math.abs(Math.sin(S.t * 2.2 + i * 1.9));
+    ctx.fillStyle = i % 4 ? '#ffb703' : '#ffd166';
+    ctx.beginPath(); ctx.arc(ex, ey, 1.6 + (i % 3), 0, TAU); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  const chips = ['✦ 6 chapters', '⚓ sail & ride', '☾ day · night · rain', '♆ guardian boss', '✦ fast travel'];
+  ctx.font = '600 16px Georgia';
+  let chipX = VW / 2 - chips.reduce((a, c) => a + ctx.measureText(c).width + 44, 0) / 2;
+  for (const c of chips) {
+    const w = ctx.measureText(c).width + 30;
+    ctx.fillStyle = 'rgba(13,24,42,0.72)'; rr(chipX, VH * 0.58 - 52, w, 36, 18); ctx.fill();
+    ctx.strokeStyle = 'rgba(255,209,102,0.7)'; ctx.lineWidth = 1.6; ctx.stroke();
+    ctx.fillStyle = '#ffe8a3'; ctx.fillText(c, chipX + w / 2, VH * 0.58 - 29);
+    chipX += w + 14;
+  }
   panel(VW / 2 - 360, VH * 0.58, 720, 196);
   ctx.fillStyle = '#fff7e0'; ctx.font = '19px Georgia';
   const lines = [
@@ -1182,7 +1322,7 @@ function drawTitle() {
     'day and night, rain and sprites — and a map that always shows the way.',
     '',
     'WASD / arrows move · Shift sprint · E talk · F ride & sail · Space sword',
-    'M map · Q potion · wheel zoom · touch joystick on the left',
+    'M map + fast travel · K dash · Q potion · wheel zoom · touch joystick',
   ];
   lines.forEach((l, i) => ctx.fillText(l, VW / 2, VH * 0.58 + 42 + i * 27));
   const pulse = 0.75 + Math.sin(S.t * 3.2) * 0.25;
@@ -1203,12 +1343,13 @@ function drawOverlay() {
       'WASD / arrow keys — move        Shift — sprint (stamina)',
       'E — talk, light braziers, use the altar',
       'F — ride the wind-cart / sail the boat, hop out',
-      'Space or click — lantern-sword swing',
+      'Space or click — lantern-sword swing      K / right-click — dash (briefly untouchable)',
       'M — full map with your route      H — this help',
       'Q — drink a potion      B — buy one from Sable (15 coins)',
       'Mouse wheel — zoom      Esc — pause',
       '',
-      'Follow the gold beacon and the dashed route.',
+      'Follow the gold beacon. Discover all 8 places (+10 coins each),',
+      'then click them on the map (M) to fast-travel.',
       'Sprites hunt at night and in rain — fight or run to lamplight.',
       'Your progress saves automatically in this browser.',
     ];
@@ -1256,6 +1397,23 @@ function applyShot() {
     S.dayT = 0.45; S.quest = 2; S.coins = 58; S.level = 3; S.mapOpen = true;
     S.player.x = PLACES.village.x + 320; S.player.y = PLACES.village.y + 260;
     S.cam.x = S.player.x; S.cam.y = S.player.y;
+  } else if (shot === 'boat') {
+    S.dayT = 0.46; S.quest = 2; S.coins = 64; S.level = 3;
+    S.discovered = new Set(['village', 'harbor', 'orchard', 'lighthouse']);
+    S.player.vehicle = 'boat'; S.player.dir = 0.5;
+    S.boat.x = PLACES.harbor.x + 520; S.boat.y = PLACES.harbor.y + 430; S.boat.dir = 0.5;
+    S.player.x = S.boat.x; S.player.y = S.boat.y;
+    S.cam.x = S.boat.x + 120; S.cam.y = S.boat.y - 60; S.cam.zoom = 0.95;
+    toast('✦ Discovered: Lantern Harbor  +10 coins  (4/8)');
+  } else if (shot === 'boss') {
+    S.dayT = 0.8; S.quest = 5; S.coins = 142; S.level = 5; S.player.maxHp = 8; S.player.hp = 7;
+    S.discovered = new Set(Object.keys(PLACES));
+    BRAZIERS.forEach(b => b.lit = true);
+    S.player.x = PLACES.shrine.x - 150; S.player.y = PLACES.shrine.y + 300; S.player.dir = -0.9; S.player.swing = 0.2;
+    S.cam.x = PLACES.shrine.x + 30; S.cam.y = PLACES.shrine.y + 130; S.cam.zoom = 0.92;
+    spawnGuardian(); S.guardian.hp = 9; S.shake = 0; S.guardian.x = PLACES.shrine.x + 190; S.guardian.y = PLACES.shrine.y + 230;
+    burst(S.guardian.x, S.guardian.y - 40, '#e0aaff', 26);
+    floater(S.guardian.x, S.guardian.y - 150, '-1', '#e0aaff');
   } else if (shot === 'night') {
     S.dayT = 0.02; S.quest = 4; S.coins = 96; S.level = 4; BRAZIERS[0].lit = true; BRAZIERS[1].lit = true;
     S.player.x = PLACES.lighthouse.x - 430; S.player.y = PLACES.lighthouse.y - 40; S.player.dir = -0.7;
