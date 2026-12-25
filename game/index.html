@@ -189,6 +189,23 @@ const BRAZIERS = [
   { x: PLACES.ruins.x + 40, y: PLACES.ruins.y - 190, lit: false },
   { x: PLACES.ruins.x + 210, y: PLACES.ruins.y + 40, lit: false },
 ];
+/* 12 hidden Ember Shards — one or two tucked near every landmark */
+const SHARDS = [];
+(function scatterShards() {
+  const anchors = [
+    [PLACES.village, -470, 330], [PLACES.village, 520, -330],
+    [PLACES.harbor, -430, 60], [PLACES.lighthouse, 330, -260],
+    [PLACES.windmill, 420, 300], [PLACES.windmill, -520, -240],
+    [PLACES.ruins, -430, -330], [PLACES.shrine, 430, 240],
+    [PLACES.shrine, -520, 330], [PLACES.orchard, 480, -330],
+    [PLACES.falls, -380, 300], [PLACES.falls, 460, 260],
+  ];
+  for (const [place, dx, dy] of anchors) {
+    let x = place.x + dx, y = place.y + dy;
+    for (let r = 0; r < 900 && isWater(x, y); r += 40) { x += 37; y -= 29; }
+    SHARDS.push({ x, y, taken: false, ph: rng() * TAU });
+  }
+})();
 
 /* ---------- people ---------- */
 const NPCS = [
@@ -233,7 +250,7 @@ const QUESTS = [
 /* ---------- state ---------- */
 const S = {
   started: false, paused: false, mapOpen: false, help: false, over: false, won: false,
-  t: 0, dayT: 0.32, weather: 'clear', weatherT: 50,
+  t: 0, dayT: 0.32, day: 1, weather: 'clear', weatherT: 50,
   quest: 0, coins: 12, berries: 0, shells: 0, crystals: 0, potions: 1,
   level: 1, xp: 0, kills: 0, discovered: new Set(['village']),
   toast: '', toastT: 0, dialog: null, dialogLine: 0, muted: false,
@@ -242,7 +259,8 @@ const S = {
   cart: { x: PLACES.village.x + 210, y: PLACES.village.y + 180, dir: 0.4 },
   boat: { x: PLACES.harbor.x + 40, y: PLACES.harbor.y + 190, dir: Math.PI / 2 },
   sprites: [], particles: [], birds: [], rain: [], floaters: [], shake: 0,
-  guardian: null, guardianDown: false,
+  guardian: null, guardianDown: false, shardCount: 0, fishCaught: 0,
+  fishing: { state: 'idle', t: 0, x: 0, y: 0 },
 };
 for (let i = 0; i < 14; i++) S.birds.push({ x: rng() * WORLD.w, y: rng() * WORLD.h, a: rng() * TAU, s: 26 + rng() * 30, ph: rng() * TAU });
 function toast(msg) { S.toast = msg; S.toastT = 4.2; statusEl.textContent = msg; }
@@ -263,6 +281,7 @@ function save() {
       quest: S.quest, coins: S.coins, berries: S.berries, shells: S.shells, crystals: S.crystals,
       potions: S.potions, level: S.level, xp: S.xp, kills: S.kills, won: S.won,
       x: S.player.x, y: S.player.y, lit: BRAZIERS.map(b => b.lit), discovered: [...S.discovered], guardianDown: S.guardianDown,
+      day: S.day, fishCaught: S.fishCaught, shards: SHARDS.map(sh => sh.taken ? 1 : 0).join(''),
       taken: pickups.map(p => p.taken ? 1 : 0).join(''),
     }));
   } catch (e) { /* private mode: play on without saving */ }
@@ -276,6 +295,9 @@ function load() {
     BRAZIERS.forEach((b, i) => b.lit = !!d.lit[i]);
     if (d.discovered) S.discovered = new Set(d.discovered);
     S.guardianDown = !!d.guardianDown;
+    if (d.day) S.day = d.day;
+    if (d.fishCaught) S.fishCaught = d.fishCaught;
+    if (d.shards) { SHARDS.forEach((sh, i) => sh.taken = d.shards[i] === '1'); S.shardCount = SHARDS.filter(sh => sh.taken).length; }
     pickups.forEach((p, i) => p.taken = d.taken[i] === '1');
   } catch (e) { /* fresh start */ }
 }
@@ -328,6 +350,7 @@ window.addEventListener('keydown', e => {
   if (k === 'q') drinkPotion();
   if (k === ' ') swing();
   if (k === 'k' || k === 'control') dash();
+  if (k === 'g') fishAction();
   if (k === 'r' && S.over) respawn();
 });
 window.addEventListener('keyup', e => keys[e.key.toLowerCase()] = false);
@@ -408,6 +431,45 @@ function toggleVehicle() {
   }
   if (dist(p.x, p.y, S.cart.x, S.cart.y) < 110) { p.vehicle = 'cart'; toast('Wind-cart! Fast on roads. F to hop out.'); tone(523, 0.3, 'triangle', 0.07); }
   else if (dist(p.x, p.y, S.boat.x, S.boat.y) < 130) { p.vehicle = 'boat'; p.x = S.boat.x; p.y = S.boat.y; toast('Sailboat! Cross the bay. F near shore to hop out.'); tone(440, 0.35, 'triangle', 0.07); }
+}
+function nearWater() {
+  const p = S.player;
+  if (p.vehicle === 'boat') return true;
+  for (let i = 0; i < 12; i++) {
+    const a = i / 12 * TAU;
+    if (isWater(p.x + Math.cos(a) * 105, p.y + Math.sin(a) * 105)) return true;
+  }
+  return false;
+}
+const FISH = [
+  ['Minnow', 3, 0.34], ['Bay Perch', 6, 0.28], ['Sun Trout', 10, 0.2],
+  ['Lantern Eel', 16, 0.11], ['Golden Koi', 40, 0.05], ['Ember Leviathan', 90, 0.02],
+];
+function fishAction() {
+  if (!S.started || S.dialog || S.over || S.paused || S.mapOpen) return;
+  const f = S.fishing, p = S.player;
+  if (f.state === 'bite') {
+    f.state = 'idle';
+    let roll = Math.random(), fish = FISH[0];
+    for (const row of FISH) { if (roll < row[2]) { fish = row; break; } roll -= row[2]; }
+    S.fishCaught++; S.coins += fish[1];
+    toast('🎣 ' + fish[0] + '! Sold for +' + fish[1] + ' coins  (fish #' + S.fishCaught + ')');
+    floater(p.x, p.y - 84, '🎣 +' + fish[1], '#7bf1d3');
+    burst(f.x, f.y, '#7bf1d3', 18); chime(1175); gainXp(8); save();
+    return;
+  }
+  if (f.state === 'waiting') { f.state = 'idle'; toast('Reeled in. The fish keep their secrets.'); return; }
+  if (!nearWater()) { toast('Find the shore or hop in the boat to fish (G)'); return; }
+  f.state = 'waiting'; f.t = 1.8 + Math.random() * 3.2;
+  f.x = p.x + Math.cos(p.dir) * 128; f.y = p.y + Math.sin(p.dir) * 128;
+  if (!isWater(f.x, f.y)) { /* cast toward the nearest water instead */
+    for (let i = 0; i < 16; i++) {
+      const a = i / 16 * TAU, x = p.x + Math.cos(a) * 128, y = p.y + Math.sin(a) * 128;
+      if (isWater(x, y)) { f.x = x; f.y = y; break; }
+    }
+  }
+  toast('Cast! Wait for the bite, then press G…');
+  tone(660, 0.18, 'sine', 0.05, 990);
 }
 function buyPotion() {
   const n = nearestNpc(130);
@@ -491,7 +553,9 @@ function update(dt) {
     return;
   }
   if (S.paused || S.mapOpen || S.help) return;
+  const prevDayT = S.dayT;
   S.dayT = (S.dayT + dt / 300) % 1;
+  if (S.dayT < prevDayT && !S.shotMode) { S.day++; toast('☀ Day ' + S.day + ' on Emberfall Isle'); }
   S.weatherT -= dt;
   if (S.weatherT <= 0) {
     S.weather = S.weather === 'rain' ? 'clear' : (Math.random() < 0.4 ? 'rain' : 'clear');
@@ -512,6 +576,15 @@ function update(dt) {
   if (p.vehicle === 'boat') speed = 430;
   if (!p.vehicle && isSand(p.x, p.y)) speed *= 0.82;
   if (S.dialog || S.over) { ix = 0; iy = 0; }
+  if (S.fishing.state !== 'idle') {
+    if (il > 0.2 && !p.vehicle) { S.fishing.state = 'idle'; toast('Line tangled — cast again with G'); }
+    else {
+      S.fishing.t -= dt;
+      if (S.fishing.state === 'waiting' && S.fishing.t <= 0) { S.fishing.state = 'bite'; S.fishing.t = 1.25; tone(1319, 0.22, 'sine', 0.08); }
+      else if (S.fishing.state === 'bite' && S.fishing.t <= 0) { S.fishing.state = 'idle'; toast('It slipped away… cast again (G)'); }
+    }
+    ix = 0; iy = 0;
+  }
   p.vx = lerp(p.vx, ix * speed, 1 - Math.pow(0.0001, dt));
   p.vy = lerp(p.vy, iy * speed, 1 - Math.pow(0.0001, dt));
   if (il > 0.12) { p.dir = Math.atan2(iy, ix); p.walk += dt * Math.hypot(p.vx, p.vy) * 0.045; }
@@ -551,6 +624,15 @@ function update(dt) {
     if (pk.kind === 'crystal') { S.crystals++; S.coins += 8; toast('Crystal! Sold on the spot +8 coins'); }
     if (pk.kind === 'coin') { S.coins += 2; toast('+2 coins'); }
     burst(pk.x, pk.y - 12, '#ffd166', 10); chime(1047); gainXp(4); save();
+  }
+  /* ember shards */
+  for (const sh of SHARDS) {
+    if (sh.taken || dist(p.x, p.y, sh.x, sh.y) > 52) continue;
+    sh.taken = true; S.shardCount++; S.coins += 25;
+    burst(sh.x, sh.y - 26, '#ffb703', 34); chime(1568); gainXp(25);
+    if (S.shardCount >= 12) { toast('🏆 ALL 12 EMBER SHARDS! Keeper of the Isle!'); fanfare(); }
+    else toast('◆ Ember Shard ' + S.shardCount + '/12  +25 coins');
+    save();
   }
   /* NPC wander */
   for (const n of NPCS) {
@@ -912,6 +994,40 @@ function drawWorld() {
   for (const t of tufts) if (near(t.x, t.y)) ctx.fillRect(t.x, t.y, 3, 9 * t.s);
   for (const f of flowers) if (near(f.x, f.y)) { ctx.fillStyle = f.c; ctx.beginPath(); ctx.arc(f.x, f.y, 3.6, 0, TAU); ctx.fill(); }
   for (const pk of pickups) if (!pk.taken && near(pk.x, pk.y)) drawPickup(pk);
+  for (const sh of SHARDS) if (!sh.taken && near(sh.x, sh.y)) {
+    const bob = Math.sin(S.t * 2.6 + sh.ph) * 7;
+    const glow = ctx.createRadialGradient(sh.x, sh.y - 30 + bob, 3, sh.x, sh.y - 30 + bob, 58);
+    glow.addColorStop(0, 'rgba(255,183,3,0.75)'); glow.addColorStop(1, 'rgba(255,183,3,0)');
+    ctx.fillStyle = glow; ctx.beginPath(); ctx.arc(sh.x, sh.y - 30 + bob, 58, 0, TAU); ctx.fill();
+    shadow(sh.x, sh.y + 8, 17, 6);
+    ctx.fillStyle = '#f77f00';
+    ctx.beginPath();
+    ctx.moveTo(sh.x, sh.y - 62 + bob); ctx.lineTo(sh.x + 15, sh.y - 30 + bob);
+    ctx.lineTo(sh.x, sh.y - 2 + bob); ctx.lineTo(sh.x - 15, sh.y - 30 + bob);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#ffe8a3';
+    ctx.beginPath();
+    ctx.moveTo(sh.x, sh.y - 62 + bob); ctx.lineTo(sh.x + 15, sh.y - 30 + bob); ctx.lineTo(sh.x, sh.y - 30 + bob);
+    ctx.closePath(); ctx.fill();
+  }
+  if (S.fishing.state !== 'idle') {
+    const f = S.fishing, p2 = S.player;
+    ctx.strokeStyle = 'rgba(255,247,224,0.85)'; ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(p2.x + Math.cos(p2.dir) * 30, p2.y - 34);
+    ctx.quadraticCurveTo((p2.x + f.x) / 2, Math.min(p2.y, f.y) - 74, f.x, f.y);
+    ctx.stroke();
+    const dip = f.state === 'bite' ? Math.sin(S.t * 26) * 4 : Math.sin(S.t * 3) * 2;
+    ctx.strokeStyle = 'rgba(190,225,255,0.7)'; ctx.lineWidth = 2.4;
+    ctx.beginPath(); ctx.ellipse(f.x, f.y + 3, 20 + Math.sin(S.t * 4) * 5, 7, 0, 0, TAU); ctx.stroke();
+    ctx.fillStyle = '#ef476f'; ctx.beginPath(); ctx.arc(f.x, f.y - 4 + dip, 7, 0, TAU); ctx.fill();
+    ctx.fillStyle = '#fff7e0'; ctx.beginPath(); ctx.arc(f.x, f.y - 8 + dip, 4, 0, TAU); ctx.fill();
+    if (f.state === 'bite') {
+      ctx.fillStyle = '#ffd166'; ctx.font = 'bold 44px Georgia'; ctx.textAlign = 'center';
+      ctx.fillText('!', f.x, f.y - 42 + Math.sin(S.t * 10) * 5);
+      ctx.textAlign = 'left';
+    }
+  }
   /* y-sorted actors and scenery */
   const drawables = [];
   for (const t of trees) if (near(t.x, t.y)) drawables.push({ y: t.y, f: () => drawTree(t) });
@@ -1058,6 +1174,25 @@ function drawWorld() {
   const vg = ctx.createRadialGradient(VW / 2, VH / 2, Math.min(VW, VH) * 0.42, VW / 2, VH / 2, Math.max(VW, VH) * 0.78);
   vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(6,10,24,0.34)');
   ctx.fillStyle = vg; ctx.fillRect(0, 0, VW, VH);
+  if (night > 0.45 && S.weather !== 'rain') {
+    for (let band = 0; band < 3; band++) {
+      ctx.beginPath();
+      for (let x = 0; x <= VW; x += 26) {
+        const y = 56 + band * 44 + Math.sin(x * 0.006 + S.t * 0.55 + band * 1.7) * 34;
+        x === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+      }
+      ctx.strokeStyle = ['rgba(6,214,160,', 'rgba(72,202,228,', 'rgba(157,78,221,'][band] + (0.2 * night) + ')';
+      ctx.lineWidth = 30 - band * 7; ctx.lineCap = 'round'; ctx.stroke();
+    }
+    const starCycle = S.t % 17;
+    if (starCycle < 0.9) {
+      const sx = VW * 0.78 - starCycle * 520, sy = 70 + starCycle * 240;
+      const sg = ctx.createLinearGradient(sx, sy, sx + 130, sy - 60);
+      sg.addColorStop(0, 'rgba(255,255,255,0.95)'); sg.addColorStop(1, 'rgba(255,255,255,0)');
+      ctx.strokeStyle = sg; ctx.lineWidth = 3.4; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(sx + 130, sy - 60); ctx.stroke();
+    }
+  }
   return zoom;
 }
 function panel(x, y, w, h) {
@@ -1125,7 +1260,7 @@ function drawHUD() {
   ctx.fillStyle = '#06d6a0'; rr(36, 64, 180 * p.stamina, 10, 5); ctx.fill();
   ctx.fillStyle = '#fff7e0'; ctx.font = '600 16px Georgia';
   ctx.fillText('Lv ' + S.level + '   ● ' + S.coins + ' coins   🧪 ' + S.potions, 36, 102);
-  ctx.fillText('🍒 ' + S.berries + '   🐚 ' + S.shells + '   ◆ ' + S.crystals + '   ✦ ' + S.discovered.size + '/8', 196, 102);
+  ctx.fillText('🍒 ' + S.berries + '  🐚 ' + S.shells + '  ◆ ' + S.shardCount + '/12  ✦ ' + S.discovered.size + '/8', 196, 102);
   const q = QUESTS[S.quest];
   const tg = q.target();
   const d = Math.round(dist(p.x, p.y, tg.x, tg.y) / 10);
@@ -1140,11 +1275,11 @@ function drawHUD() {
   drawMinimap();
   const hour = Math.floor(((S.dayT + 0.25) % 1) * 24);
   const mins = Math.floor((((S.dayT + 0.25) % 1) * 24 % 1) * 60);
-  panel(VW - 196, VH - 64, 178, 46);
+  panel(VW - 226, VH - 64, 208, 46);
   ctx.fillStyle = '#fff7e0'; ctx.font = '600 16px Georgia'; ctx.textAlign = 'center';
-  ctx.fillText((nightAmount() > 0.5 ? '☾ ' : '☀ ') + String(hour).padStart(2, '0') + ':' + String(mins).padStart(2, '0') + (S.weather === 'rain' ? '  🌧 rain' : '  clear'), VW - 107, VH - 35);
+  ctx.fillText('Day ' + S.day + '  ' + (nightAmount() > 0.5 ? '☾ ' : '☀ ') + String(hour).padStart(2, '0') + ':' + String(mins).padStart(2, '0') + (S.weather === 'rain' ? '  🌧' : ''), VW - 122, VH - 35);
   ctx.textAlign = 'left'; ctx.fillStyle = 'rgba(255,247,224,0.85)'; ctx.font = '14px Georgia';
-  ctx.fillText('WASD move · Shift sprint · K dash' + (p.dashCd > 0 ? ' (' + p.dashCd.toFixed(1) + ')' : ' ✓') + ' · E talk · F ride/sail · Space sword · H help', 20, VH - 20);
+  ctx.fillText('WASD move · Shift sprint · K dash' + (p.dashCd > 0 ? ' (' + p.dashCd.toFixed(1) + ')' : ' ✓') + ' · E talk · F ride/sail · G fish · Space sword · H help', 20, VH - 20);
   if (S.guardian) {
     const bw = Math.min(560, VW - 120);
     panel(VW / 2 - bw / 2, 84, bw, 52);
@@ -1160,7 +1295,11 @@ function drawHUD() {
   if (n && !S.dialog) prompt = 'E — talk to ' + n.name + (n.name === 'Sable' ? '   ·   B — buy potion (15)' : '');
   else if (!p.vehicle && dist(p.x, p.y, S.cart.x, S.cart.y) < 110) prompt = 'F — ride the wind-cart';
   else if (!p.vehicle && dist(p.x, p.y, S.boat.x, S.boat.y) < 130) prompt = 'F — sail the boat';
+  else if (p.vehicle === 'boat') prompt = 'F — hop out   ·   G — fish from the boat';
   else if (p.vehicle) prompt = 'F — hop out';
+  else if (S.fishing.state === 'bite') prompt = 'G — reel it in!';
+  else if (S.fishing.state === 'waiting') prompt = 'Waiting for a bite…  G — reel in';
+  else if (nearWater()) prompt = 'G — cast a fishing line';
   for (const b of BRAZIERS) if (!b.lit && dist(p.x, p.y, b.x, b.y) < 110) prompt = 'E — light the brazier';
   if (dist(p.x, p.y, PLACES.shrine.x, PLACES.shrine.y) < 150) prompt = 'E — the shrine altar';
   if (prompt) {
@@ -1304,7 +1443,7 @@ function drawTitle() {
     ctx.beginPath(); ctx.arc(ex, ey, 1.6 + (i % 3), 0, TAU); ctx.fill();
   }
   ctx.globalAlpha = 1;
-  const chips = ['✦ 6 chapters', '⚓ sail & ride', '☾ day · night · rain', '♆ guardian boss', '✦ fast travel'];
+  const chips = ['✦ 6 chapters', '⚓ sail & ride', '🎣 fishing', '◆ 12 ember shards', '♆ guardian boss', '✦ fast travel'];
   ctx.font = '600 16px Georgia';
   let chipX = VW / 2 - chips.reduce((a, c) => a + ctx.measureText(c).width + 44, 0) / 2;
   for (const c of chips) {
@@ -1322,7 +1461,7 @@ function drawTitle() {
     'day and night, rain and sprites — and a map that always shows the way.',
     '',
     'WASD / arrows move · Shift sprint · E talk · F ride & sail · Space sword',
-    'M map + fast travel · K dash · Q potion · wheel zoom · touch joystick',
+    'M map + fast travel · K dash · G fish · Q potion · wheel zoom · touch',
   ];
   lines.forEach((l, i) => ctx.fillText(l, VW / 2, VH * 0.58 + 42 + i * 27));
   const pulse = 0.75 + Math.sin(S.t * 3.2) * 0.25;
@@ -1346,9 +1485,11 @@ function drawOverlay() {
       'Space or click — lantern-sword swing      K / right-click — dash (briefly untouchable)',
       'M — full map with your route      H — this help',
       'Q — drink a potion      B — buy one from Sable (15 coins)',
+      'G — fish at the shore or from the boat; press G again at the bite',
       'Mouse wheel — zoom      Esc — pause',
       '',
       'Follow the gold beacon. Discover all 8 places (+10 coins each),',
+      'hunt the 12 hidden Ember Shards (+25 each) and fish the bay dry,',
       'then click them on the map (M) to fast-travel.',
       'Sprites hunt at night and in rain — fight or run to lamplight.',
       'Your progress saves automatically in this browser.',
@@ -1383,6 +1524,7 @@ function applyShot() {
   const q = new URLSearchParams(location.search);
   const shot = q.get('shot');
   if (!shot) { load(); return; }
+  S.shotMode = true;
   S.started = shot !== 'cover';
   if (shot === 'cover') {
     S.dayT = 0.42; S.cam.x = PLACES.village.x; S.cam.y = PLACES.village.y - 40; S.cam.zoom = 0.92;
@@ -1414,6 +1556,15 @@ function applyShot() {
     spawnGuardian(); S.guardian.hp = 9; S.shake = 0; S.guardian.x = PLACES.shrine.x + 190; S.guardian.y = PLACES.shrine.y + 230;
     burst(S.guardian.x, S.guardian.y - 40, '#e0aaff', 26);
     floater(S.guardian.x, S.guardian.y - 150, '-1', '#e0aaff');
+  } else if (shot === 'fishing') {
+    S.dayT = 0.58; S.quest = 3; S.coins = 88; S.level = 4; S.day = 2; S.shardCount = 5;
+    SHARDS.slice(0, 5).forEach(sh => sh.taken = true);
+    S.discovered = new Set(['village', 'harbor', 'orchard', 'lighthouse', 'windmill']);
+    S.player.x = PLACES.harbor.x - 60; S.player.y = PLACES.harbor.y + 48; S.player.dir = Math.PI / 2;
+    S.boat.x = PLACES.harbor.x + 330; S.boat.y = PLACES.harbor.y + 300; S.boat.dir = 0.6;
+    S.cam.x = S.player.x + 40; S.cam.y = S.player.y + 30; S.cam.zoom = 0.98;
+    S.fishing = { state: 'bite', t: 9, x: S.player.x + 16, y: S.player.y + 205 };
+    toast('◆ Ember Shard 5/12  +25 coins — something is biting!');
   } else if (shot === 'night') {
     S.dayT = 0.02; S.quest = 4; S.coins = 96; S.level = 4; BRAZIERS[0].lit = true; BRAZIERS[1].lit = true;
     S.player.x = PLACES.lighthouse.x - 430; S.player.y = PLACES.lighthouse.y - 40; S.player.dir = -0.7;
